@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @Singleton
 class GameRepository @Inject constructor(
@@ -97,69 +100,83 @@ class GameRepository @Inject constructor(
 
     suspend fun submitMove(roomId: String, cellIndex: Int, userId: String): Result<Unit> {
         return try {
-            roomsRef.child(roomId).runTransaction(object : Transaction.Handler {
-                override fun doTransaction(currentData: MutableData): Transaction.Result {
-                    val room = currentData.getValue(GameRoom::class.java)
-                        ?: return Transaction.abort()
+            // We wrap the callback-based transaction in a coroutine
+            suspendCancellableCoroutine<Unit> { continuation ->
+                roomsRef.child(roomId).runTransaction(object : Transaction.Handler {
+                    override fun doTransaction(currentData: MutableData): Transaction.Result {
+                        val room = currentData.getValue(GameRoom::class.java)
+                        // If data is null, abort
+                            ?: return Transaction.success(currentData)
 
-                    // Verify it's player's turn
-                    if (room.turn != userId) {
-                        Log.d("GameRepository", "Not player's turn")
-                        return Transaction.abort()
+                        // 1. Verify Turn
+                        if (room.turn != userId) {
+                            Log.d("GameRepository", "Not player's turn")
+                            return Transaction.abort()
+                        }
+
+                        // 2. Verify Active
+                        if (room.status != GameStatus.ACTIVE) {
+                            Log.d("GameRepository", "Game not active")
+                            return Transaction.abort()
+                        }
+
+                        // 3. Verify Move Legality
+                        val board = GameEngine.parseBoard(room.board)
+                        if (!GameEngine.isLegalMove(board, cellIndex, userId)) {
+                            Log.d("GameRepository", "Illegal move")
+                            return Transaction.abort()
+                        }
+
+                        // 4. Apply Move
+                        val newBoard = GameEngine.applyMove(board, cellIndex, userId)
+                        val updatedBoard = GameEngine.parseBoard(newBoard)
+
+                        // 5. Check Win/Draw
+                        val winner = GameEngine.computeWinner(updatedBoard, room.players.xUserId, room.players.oUserId)
+                        val isDraw = winner == null && GameEngine.isDraw(updatedBoard)
+
+                        currentData.child("board").value = newBoard
+
+                        if (winner != null) {
+                            currentData.child("status").value = GameStatus.FINISHED.name
+                            currentData.child("winner").value = winner
+                        } else if (isDraw) {
+                            currentData.child("status").value = GameStatus.FINISHED.name
+                            currentData.child("winner").value = null
+                        } else {
+                            val nextTurn = GameEngine.nextTurn(userId, room.players.xUserId, room.players.oUserId)
+                            currentData.child("turn").value = nextTurn
+                        }
+
+                        return Transaction.success(currentData)
                     }
 
-                    // Verify game is active
-                    if (room.status != GameStatus.ACTIVE) {
-                        Log.d("GameRepository", "Game not active")
-                        return Transaction.abort()
+                    override fun onComplete(error: DatabaseError?, committed: Boolean, snapshot: DataSnapshot?) {
+                        if (error != null) {
+                            // Transaction failed with a database error
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(error.toException())
+                            }
+                        } else if (!committed) {
+                            // Transaction was aborted (e.g., illegal move or not your turn)
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(Exception("Move invalid or Transaction aborted"))
+                            }
+                        } else {
+                            // Success
+                            if (continuation.isActive) {
+                                continuation.resume(Unit)
+                            }
+                        }
                     }
-
-                    // Parse board and check move legality
-                    val board = GameEngine.parseBoard(room.board)
-                    if (!GameEngine.isLegalMove(board, cellIndex, userId)) {
-                        Log.d("GameRepository", "Illegal move")
-                        return Transaction.abort()
-                    }
-
-                    // Apply move
-                    val newBoard = GameEngine.applyMove(board, cellIndex, userId)
-                    val updatedBoard = GameEngine.parseBoard(newBoard)
-
-                    // Check for winner or draw
-                    val winner = GameEngine.computeWinner(updatedBoard, room.players.xUserId, room.players.oUserId)
-                    val isDraw = winner == null && GameEngine.isDraw(updatedBoard)
-
-                    currentData.child("board").value = newBoard
-
-                    if (winner != null) {
-                        currentData.child("status").value = GameStatus.FINISHED.name
-                        currentData.child("winner").value = winner
-                    } else if (isDraw) {
-                        currentData.child("status").value = GameStatus.FINISHED.name
-                        currentData.child("winner").value = null
-                    } else {
-                        // Switch turn
-                        val nextTurn = GameEngine.nextTurn(userId, room.players.xUserId, room.players.oUserId)
-                        currentData.child("turn").value = nextTurn
-                    }
-
-                    return Transaction.success(currentData)
-                }
-
-                override fun onComplete(error: DatabaseError?, committed: Boolean, snapshot: DataSnapshot?) {
-                    if (error != null) {
-                        Log.e("GameRepository", "Transaction error: ${error.message}")
-                    }
-                }
-            }).await()
-
+                })
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e("GameRepository", "Error submitting move: ${e.message}")
             Result.failure(e)
         }
     }
-
     suspend fun forfeit(roomId: String, userId: String): Result<Unit> {
         return try {
             val snapshot = roomsRef.child(roomId).get().await()
